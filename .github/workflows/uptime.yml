@@ -1,0 +1,73 @@
+# مراقبة مُدارة من خارج السيرفر (جلسة 69، 16 ديسمبر 2026).
+# كل 5 دقائق: الموقع وalmoghassil وadmin_panel (3 محاولات لكلٍّ قبل الحكم بالفشل).
+# تلغرام عند تغيّر الحالة فقط: 🔴 انقطع / ✅ عاد (مع المدة). نتيجة التشغيل نفسها (نجاح/فشل) هي «الحالة السابقة».
+# أول كل شهر: commit فارغ كي لا يوقف GitHub المهام المجدولة بعد 60 يوماً بلا نشاط.
+name: uptime
+on:
+  schedule:
+    - cron: "*/5 * * * *"
+    - cron: "17 3 1 * *"
+  workflow_dispatch:
+permissions:
+  contents: write
+  actions: read
+concurrency:
+  group: uptime
+  cancel-in-progress: false
+jobs:
+  check:
+    if: github.event.schedule != '17 3 1 * *'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: الحالة السابقة
+        id: prev
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          P=$(gh api "repos/${{ github.repository }}/actions/workflows/uptime.yml/runs?status=completed&per_page=10" \
+               --jq '[.workflow_runs[] | select(.event=="schedule" or .event=="workflow_dispatch") | select(.conclusion=="success" or .conclusion=="failure")][0] | "\(.conclusion) \(.updated_at)"' 2>/dev/null || echo "unknown -")
+          echo "conclusion=${P%% *}" >> $GITHUB_OUTPUT
+          echo "since=${P#* }" >> $GITHUB_OUTPUT
+          echo "السابق: $P"
+      - name: الفحص
+        id: chk
+        run: |
+          F=""
+          chk(){ for i in 1 2 3; do c=$(curl -s -o /dev/null -w '%{http_code}' -m 20 "$2"); [ "$c" = 200 ] && return 0; sleep 10; done; F="$F $1=$c"; }
+          chk "الموقع" "https://mudara-erp.com/"
+          chk "almoghassil" "https://almoghassil.mudara-erp.com/web/login"
+          chk "admin_panel" "https://admin_panel.mudara-erp.com/web/login"
+          echo "fail=$F" >> $GITHUB_OUTPUT
+          [ -z "$F" ] && echo "✅ كله سليم" || echo "🔴$F"
+      - name: تلغرام عند تغيّر الحالة
+        env:
+          TG_TOKEN: ${{ secrets.TG_TOKEN }}
+          TG_CHAT: ${{ secrets.TG_CHAT }}
+          FAIL: ${{ steps.chk.outputs.fail }}
+          PREV: ${{ steps.prev.outputs.conclusion }}
+          SINCE: ${{ steps.prev.outputs.since }}
+          RUN: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          NOW=$(TZ=Asia/Riyadh date '+%Y-%m-%d %H:%M')
+          send(){ curl -s -m 20 -X POST "https://api.telegram.org/bot${TG_TOKEN}/sendMessage" -d chat_id="$TG_CHAT" --data-urlencode text="$1" >/dev/null && echo "أُرسل"; }
+          if [ -n "$FAIL" ] && [ "$PREV" != "failure" ]; then
+            send "🔴 مُدارة لا تُفتح من خارج السيرفر
+          ${FAIL}
+          ${NOW} (الرياض)
+          ${RUN}"
+          elif [ -z "$FAIL" ] && [ "$PREV" = "failure" ]; then
+            S=$(date -d "$SINCE" +%s 2>/dev/null || echo 0); M=$(( ($(date +%s) - S) / 60 ))
+            send "✅ مُدارة عادت تعمل
+          ${NOW} (الرياض) — الانقطاع نحو ${M} دقيقة على الأقل"
+          else echo "لا تغيّر (السابق: $PREV)"; fi
+      - name: الحكم
+        run: '[ -z "${{ steps.chk.outputs.fail }}" ]'
+  keepalive:
+    if: github.event.schedule == '17 3 1 * *'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: |
+          git config user.name "uptime-keepalive"; git config user.email "uptime-keepalive@users.noreply.github.com"
+          git commit --allow-empty -m "keepalive $(date -u +%Y-%m)" && git push
